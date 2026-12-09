@@ -1,0 +1,283 @@
+---
+# Tests dns_domain (read-only checks), dns_domains_info, dns_delegation_data_info,
+# dns_record, dns_records_info.
+# Domains are never created, changed or deleted: {{ dns_test_domain }} must be an
+# existing domain. Only records with the {{ dns_test_prefix }}- prefix are created and removed.
+- name: Check if there are sc_token and sc_endpoint variables
+  no_log: true
+  fail:
+    msg: 'You need to define sc_token and sc_endpoint variables in tests/integration/integration_config.yml'
+  when: not sc_endpoint or not sc_token
+
+- name: Check if there are dns_test_domain and dns_test_prefix variables
+  fail:
+    msg: 'You need to define dns_test_domain (existing domain) and dns_test_prefix in tests/integration/integration_config.yml'
+  when: not dns_test_domain or not dns_test_prefix
+
+- name: Run DNS tests
+  environment:
+    SERVERSCOM_API_TOKEN: '{{ sc_token }}'
+    SERVERSCOM_API_URL: '{{ sc_endpoint }}'
+  vars:
+    rec_a: '{{ dns_test_prefix }}-a'
+    rec_mx: '{{ dns_test_prefix }}-mx'
+    rec_cname: '{{ dns_test_prefix }}-cname'
+  block:
+    - name: Cleanup, remove records left from a previous run
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: '{{ item.type }}'
+        name: '{{ item.name }}'
+        state: absent
+      loop:
+        - {type: A, name: '{{ rec_a }}'}
+        - {type: MX, name: '{{ rec_mx }}'}
+        - {type: CNAME, name: '{{ rec_cname }}'}
+
+    - name: Delegation data
+      serverscom.sc_api.dns_delegation_data_info:
+      register: delegation
+
+    - name: Check delegation data
+      assert:
+        that:
+          - delegation is not changed
+          - delegation.dns_delegation_data.nameservers | length > 0
+          - delegation.dns_delegation_data.required_txt
+
+    - name: Find the test domain
+      serverscom.sc_api.dns_domains_info:
+        search_pattern: '{{ dns_test_domain }}'
+      register: domains
+
+    - name: Existing domain is not modified by state=present without parameters
+      serverscom.sc_api.dns_domain:
+        name: '{{ dns_test_domain }}'
+      register: domain_same
+
+    - name: Creation of a missing domain in check mode changes nothing
+      serverscom.sc_api.dns_domain:
+        name: 'nonexistent-{{ dns_test_prefix }}.{{ dns_test_domain }}'
+        email: dns-test@example.com
+      check_mode: true
+      register: domain_check
+
+    - name: Email of an existing domain can't be changed
+      serverscom.sc_api.dns_domain:
+        name: '{{ dns_test_domain }}'
+        email: 'other-{{ (domains.dns_domains | selectattr("name", "equalto", dns_test_domain) | first).email }}'
+      register: domain_email
+      ignore_errors: true
+
+    - assert:
+        that:
+          - domains.dns_domains | selectattr('name', 'equalto', dns_test_domain) | list | length == 1
+          - domain_same is not changed
+          - domain_same.dns_domain.name == dns_test_domain
+          - domain_check is changed
+          - domain_email is failed
+
+    - name: Create A record
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+        data: 192.0.2.10
+        ttl: 300
+      register: a_create
+
+    - name: Create A record again, with the full name
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}.{{ dns_test_domain }}'
+        data: 192.0.2.10
+        ttl: 300
+      register: a_again
+
+    - name: Update A record ttl
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+        data: 192.0.2.10
+        ttl: 600
+      register: a_ttl
+
+    - name: Another value adds one more A record
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+        data: 192.0.2.11
+        ttl: 600
+      register: a_second
+
+    - name: Update record by id
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        record_id: '{{ a_second.dns_record.id }}'
+        data: 192.0.2.12
+      register: a_by_id
+
+    - name: List A records
+      serverscom.sc_api.dns_records_info:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+      register: a_list
+
+    - assert:
+        that:
+          - a_create is changed
+          - a_again is not changed
+          - a_ttl is changed
+          - a_ttl.dns_record.id == a_create.dns_record.id
+          - a_ttl.dns_record.ttl == 600
+          - a_second is changed
+          - a_second.dns_record.id != a_create.dns_record.id
+          - a_by_id is changed
+          - a_by_id.dns_record.id == a_second.dns_record.id
+          - a_list.dns_records | length == 2
+          - a_list.dns_records | map(attribute='data') | sort | list == ['192.0.2.10', '192.0.2.12']
+
+    - name: Create MX record
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: MX
+        name: '{{ rec_mx }}'
+        data: 'mail.{{ dns_test_domain }}'
+        priority: 10
+      register: mx_create
+
+    - name: Create MX record again, hostname with a trailing dot
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: MX
+        name: '{{ rec_mx }}'
+        data: 'mail.{{ dns_test_domain }}.'
+        priority: 10
+      register: mx_again
+
+    - name: Update MX priority
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: MX
+        name: '{{ rec_mx }}'
+        data: 'mail.{{ dns_test_domain }}'
+        priority: 20
+      register: mx_priority
+
+    - assert:
+        that:
+          - mx_create is changed
+          - mx_again is not changed
+          - mx_priority is changed
+          - mx_priority.dns_record.id == mx_create.dns_record.id
+          - mx_priority.dns_record.priority == 20
+
+    - name: Create CNAME record
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: CNAME
+        name: '{{ rec_cname }}'
+        data: target1.example.com
+        ttl: 60
+      register: cname_create
+
+    - name: Change CNAME target, it must be updated in place
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: CNAME
+        name: '{{ rec_cname }}'
+        data: target2.example.com
+        ttl: 60
+      register: cname_update
+
+    - name: Change CNAME target again with the same value
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: CNAME
+        name: '{{ rec_cname }}'
+        data: Target2.Example.com.
+        ttl: 60
+      register: cname_again
+
+    - name: List CNAME records
+      serverscom.sc_api.dns_records_info:
+        domain_name: '{{ dns_test_domain }}'
+        type: CNAME
+        name: '{{ rec_cname }}'
+      register: cname_list
+
+    - assert:
+        that:
+          - cname_create is changed
+          - cname_update is changed
+          - cname_update.dns_record.id == cname_create.dns_record.id
+          - cname_again is not changed
+          - cname_list.dns_records | length == 1
+          - cname_list.dns_records[0].data == 'target2.example.com'
+
+    - name: Remove A records in check mode
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+        state: absent
+      check_mode: true
+      register: a_absent_check
+
+    - name: Records are still there after check mode
+      serverscom.sc_api.dns_records_info:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+      register: a_list_after_check
+
+    - name: Remove A record by value
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+        data: 192.0.2.12
+        state: absent
+      register: a_absent_one
+
+    - name: Remove all remaining A records
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+        state: absent
+      register: a_absent
+
+    - name: Remove A records again
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_a }}'
+        state: absent
+      register: a_absent_again
+
+    - assert:
+        that:
+          - a_absent_check is changed
+          - a_list_after_check.dns_records | length == 2
+          - a_absent_one is changed
+          - a_absent_one.dns_records | length == 1
+          - a_absent is changed
+          - a_absent.dns_records | length == 1
+          - a_absent_again is not changed
+
+  always:
+    - name: Remove test records
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: '{{ item.type }}'
+        name: '{{ item.name }}'
+        state: absent
+      loop:
+        - {type: A, name: '{{ rec_a }}'}
+        - {type: MX, name: '{{ rec_mx }}'}
+        - {type: CNAME, name: '{{ rec_cname }}'}

@@ -15,6 +15,11 @@ action_groups:
     - cloud_computing_instances_info
     - cloud_computing_openstack_credentials
     - cloud_computing_regions_info
+    - dns_delegation_data_info
+    - dns_domain
+    - dns_domains_info
+    - dns_record
+    - dns_records_info
     - dedicated_server_info
     - dedicated_server_ipxe
     - dedicated_server_power

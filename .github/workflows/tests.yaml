@@ -97,6 +97,7 @@ jobs:
           cloud_computing_instance_ptr
           cloud_computing_instances_info
           cloud_computing_instance_state
+          dns
         # cloud_computing_instance_reinstall  - broken and unfinished
 
         working-directory: ansible_collections/serverscom/sc_api

@@ -1316,3 +1316,112 @@ class ScApi:
             query_parameters=None,
             good_codes=[202],
         )
+
+    # DNS domains
+
+    def list_dns_domains(
+        self, search_pattern=None, label_selector=None, delegation_status=None
+    ):
+        query = {}
+        if search_pattern:
+            query["search_pattern"] = search_pattern
+        if label_selector:
+            query["label_selector"] = label_selector
+        if delegation_status:
+            query["delegation_status"] = delegation_status
+        return self.api_helper.make_multipage_request(
+            path="/dns/domains", query_parameters=query
+        )
+
+    def get_dns_domain(self, domain_id):
+        return self.api_helper.make_get_request(path=f"/dns/domains/{domain_id}")
+
+    def post_dns_domain(self, name, email, ttl=None, labels=None):
+        body = {"name": name, "email": email}
+        if ttl is not None:
+            body["ttl"] = ttl
+        if labels:
+            body["labels"] = labels
+        return self.api_helper.make_post_request(
+            path="/dns/domains",
+            body=body,
+            query_parameters=None,
+            good_codes=[201],
+        )
+
+    def put_dns_domain(self, domain_id, labels):
+        """Only labels of a domain can be updated. Replaces existing labels."""
+        return self.api_helper.make_put_request(
+            path=f"/dns/domains/{domain_id}",
+            body={"labels": labels},
+            query_parameters=None,
+            good_codes=[200],
+        )[1]
+
+    def delete_dns_domain(self, domain_id):
+        return self.api_helper.make_delete_request(
+            path=f"/dns/domains/{domain_id}",
+            body=None,
+            query_parameters=None,
+            good_codes=[204],
+        )
+
+    def get_dns_domains_delegation_data(self):
+        return self.api_helper.make_get_request(path="/dns/domains/delegation_data")
+
+    # DNS records
+
+    def list_dns_records(self, domain_id, record_type=None):
+        query = {}
+        if record_type:
+            query["type"] = record_type
+        return self.api_helper.make_multipage_request(
+            path=f"/dns/domains/{domain_id}/records", query_parameters=query
+        )
+
+    def get_dns_record(self, domain_id, record_id):
+        return self.api_helper.make_get_request(
+            path=f"/dns/domains/{domain_id}/records/{record_id}"
+        )
+
+    def post_dns_record(
+        self, domain_id, record_type, name, data, ttl=None, priority=None
+    ):
+        body = {"type": record_type, "name": name, "data": data}
+        if ttl is not None:
+            body["ttl"] = ttl
+        if priority is not None:
+            body["priority"] = priority
+        return self.api_helper.make_post_request(
+            path=f"/dns/domains/{domain_id}/records",
+            body=body,
+            query_parameters=None,
+            good_codes=[201],
+        )
+
+    def put_dns_record(
+        self, domain_id, record_id, name=None, data=None, ttl=None, priority=None
+    ):
+        body = {}
+        if name is not None:
+            body["name"] = name
+        if data is not None:
+            body["data"] = data
+        if ttl is not None:
+            body["ttl"] = ttl
+        if priority is not None:
+            body["priority"] = priority
+        return self.api_helper.make_put_request(
+            path=f"/dns/domains/{domain_id}/records/{record_id}",
+            body=body,
+            query_parameters=None,
+            good_codes=[200],
+        )[1]
+
+    def delete_dns_record(self, domain_id, record_id):
+        return self.api_helper.make_delete_request(
+            path=f"/dns/domains/{domain_id}/records/{record_id}",
+            body=None,
+            query_parameters=None,
+            good_codes=[204],
+        )
