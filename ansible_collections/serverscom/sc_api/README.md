@@ -84,6 +84,14 @@ List of modules
 * `cloud_computing_instance_ptr` - Manage PTR records for cloud computing instances
 * `cloud_computing_openstack_credentials` - Obtain credentials for OpenStack API access
 
+**DNS**
+
+* `dns_domain` - Create/delete DNS domains, manage their labels
+* `dns_domains_info` - List of DNS domains
+* `dns_delegation_data_info` - Name servers and verification TXT value for domain delegation
+* `dns_record` - Create/update/delete DNS records of a domain, several values per name (A, AAAA, ...), `solo` to make the given values the only ones
+* `dns_records_info` - List of DNS records of a domain
+
 **SSH Keys**
 
 * `ssh_key` - SSH key management
