@@ -117,8 +117,8 @@ def test_normalize_record_name(name, expected):
 @pytest.mark.parametrize(
     "name,expected",
     [
-        ("@", "@"),
-        ("example.com.", "@"),
+        ("@", "example.com"),
+        ("example.com.", "example.com"),
         ("www", "www.example.com"),
         ("WWW.example.com", "www.example.com"),
         ("*.s3.test", "*.s3.test.example.com"),
@@ -271,7 +271,12 @@ def test_record_create(api):
     api.list_dns_records.return_value = iter([])
     api.post_dns_record.return_value = REC_A
     result = record_handler(api, ttl=300).run()
-    assert result == {"changed": True, "dns_record": REC_A}
+    assert result == {
+        "changed": True,
+        "dns_record": REC_A,
+        "dns_records": [REC_A],
+        "dns_records_removed": [],
+    }
     api.post_dns_record.assert_called_once_with(
         "d1", "A", "www.example.com", "192.0.2.1", ttl=300, priority=None
     )
@@ -468,3 +473,153 @@ def test_records_info_name_filter(api):
     ).run()
     assert result["dns_records"] == [REC_A]
     assert result["dns_domain_id"] == "d1"
+
+
+def rec(rid, data, rtype="A", name="www", ttl=300):
+    return {
+        "id": rid,
+        "type": rtype,
+        "name": name + ".example.com",
+        "data": data,
+        "ttl": ttl,
+        "priority": None,
+    }
+
+
+def test_record_list_adds_only_missing(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([rec("r1", "192.0.2.1")])
+    api.post_dns_record.side_effect = lambda *a, **k: {"id": "new", "data": a[3]}
+    result = record_handler(api, data=["192.0.2.1", "192.0.2.2"]).run()
+    assert result["changed"]
+    api.post_dns_record.assert_called_once_with(
+        "d1", "A", "www.example.com", "192.0.2.2", ttl=None, priority=None
+    )
+    assert [r["data"] for r in result["dns_records"]] == ["192.0.2.1", "192.0.2.2"]
+    assert result["dns_record"]["id"] == "r1"
+    assert result["dns_records_removed"] == []
+    api.delete_dns_record.assert_not_called()
+
+
+def test_record_list_unchanged(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([rec("r1", "192.0.2.1"), rec("r2", "192.0.2.2")])
+    result = record_handler(api, data=["192.0.2.2", "192.0.2.1"], ttl=300).run()
+    assert result["changed"] is False
+    api.post_dns_record.assert_not_called()
+    api.put_dns_record.assert_not_called()
+
+
+def test_record_without_replace_keeps_other_records(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([rec("r1", "192.0.2.1")])
+    api.post_dns_record.return_value = {"id": "new"}
+    record_handler(api, data="192.0.2.9").run()
+    api.delete_dns_record.assert_not_called()
+
+
+def test_record_replace_removes_other_values(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter(
+        [rec("r1", "192.0.2.1"), rec("r2", "192.0.2.2"), rec("r3", "192.0.2.3")]
+    )
+    api.post_dns_record.return_value = {"id": "new", "data": "192.0.2.9"}
+    result = record_handler(api, data=["192.0.2.2", "192.0.2.9"], solo=True).run()
+    assert result["changed"]
+    assert sorted(c.args[1] for c in api.delete_dns_record.call_args_list) == ["r1", "r3"]
+    assert [r["id"] for r in result["dns_records_removed"]] == ["r1", "r3"]
+    api.post_dns_record.assert_called_once()
+
+
+def test_record_replace_only_removing_is_a_change(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([rec("r1", "192.0.2.1"), rec("r2", "192.0.2.2")])
+    result = record_handler(api, data="192.0.2.1", solo=True).run()
+    assert result["changed"]
+    api.delete_dns_record.assert_called_once_with("d1", "r2")
+    api.post_dns_record.assert_not_called()
+
+
+def test_record_replace_unchanged(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([rec("r1", "192.0.2.1")])
+    result = record_handler(api, data="192.0.2.1", solo=True).run()
+    assert result["changed"] is False
+    api.delete_dns_record.assert_not_called()
+
+
+def test_record_replace_checkmode_changes_nothing(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([rec("r1", "192.0.2.1")])
+    result = record_handler(api, data="192.0.2.2", solo=True, checkmode=True).run()
+    assert result["changed"]
+    assert [r["id"] for r in result["dns_records_removed"]] == ["r1"]
+    api.delete_dns_record.assert_not_called()
+    api.post_dns_record.assert_not_called()
+
+
+def test_aaaa_records(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([])
+    api.post_dns_record.side_effect = lambda *a, **k: {"id": "n", "data": a[3]}
+    result = record_handler(
+        api, record_type="AAAA", data=["2001:db8::1", "2001:db8::2"]
+    ).run()
+    assert api.post_dns_record.call_count == 2
+    assert len(result["dns_records"]) == 2
+
+
+def test_record_string_data_is_not_split_by_commas(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([])
+    api.post_dns_record.return_value = {"id": "n"}
+    record_handler(api, record_type="TXT", data="a=1,b=2").run()
+    assert api.post_dns_record.call_args.args[3] == "a=1,b=2"
+
+
+def test_record_duplicate_values_are_added_once(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter([])
+    api.post_dns_record.return_value = {"id": "n"}
+    record_handler(api, data=["192.0.2.1", "192.0.2.1"]).run()
+    api.post_dns_record.assert_called_once()
+
+
+def test_record_cname_replace_removes_duplicates(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter(
+        [
+            rec("c1", "t1.example.com", "CNAME", "alias"),
+            rec("c2", "t2.example.com", "CNAME", "alias"),
+        ]
+    )
+    api.put_dns_record.return_value = {"id": "c1"}
+    result = record_handler(
+        api, record_type="CNAME", name="alias", data="t3.example.com", solo=True
+    ).run()
+    assert result["changed"]
+    api.put_dns_record.assert_called_once_with("d1", "c1", data="t3.example.com")
+    api.delete_dns_record.assert_called_once_with("d1", "c2")
+
+
+def test_record_absent_limited_by_values(api):
+    api.list_dns_domains.return_value = iter([DOMAIN])
+    api.list_dns_records.return_value = iter(
+        [rec("r1", "192.0.2.1"), rec("r2", "192.0.2.2"), rec("r3", "192.0.2.3")]
+    )
+    result = record_handler(api, state="absent", data=["192.0.2.1", "192.0.2.3"]).run()
+    assert [c.args[1] for c in api.delete_dns_record.call_args_list] == ["r1", "r3"]
+    assert result["changed"]
+
+
+def test_record_invalid_combinations(api):
+    with pytest.raises(ModuleError):
+        record_handler(api, state="absent", solo=True)
+    with pytest.raises(ModuleError):
+        record_handler(api, record_id="r1", solo=True)
+    with pytest.raises(ModuleError):
+        record_handler(api, record_id="r1", data=["a", "b"])
+    with pytest.raises(ModuleError):
+        record_handler(api, record_type="CNAME", data=["a.example.com", "b.example.com"])
+    with pytest.raises(ModuleError):
+        record_handler(api, data=[{"x": 1}])

@@ -22,6 +22,8 @@
     rec_a: '{{ dns_test_prefix }}-a'
     rec_mx: '{{ dns_test_prefix }}-mx'
     rec_cname: '{{ dns_test_prefix }}-cname'
+    rec_multi: '{{ dns_test_prefix }}-multi'
+    rec_aaaa: '{{ dns_test_prefix }}-aaaa'
   block:
     - name: Cleanup, remove records left from a previous run
       serverscom.sc_api.dns_record:
@@ -33,6 +35,8 @@
         - {type: A, name: '{{ rec_a }}'}
         - {type: MX, name: '{{ rec_mx }}'}
         - {type: CNAME, name: '{{ rec_cname }}'}
+        - {type: A, name: '{{ rec_multi }}'}
+        - {type: AAAA, name: '{{ rec_aaaa }}'}
 
     - name: Delegation data
       serverscom.sc_api.dns_delegation_data_info:
@@ -270,6 +274,122 @@
           - a_absent.dns_records | length == 1
           - a_absent_again is not changed
 
+    - name: Create several A records at once
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+        data: [192.0.2.21, 192.0.2.22, 192.0.2.23]
+        ttl: 300
+      register: multi_create
+
+    - name: Create several A records again
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+        data: [192.0.2.23, 192.0.2.22, 192.0.2.21]
+        ttl: 300
+      register: multi_again
+
+    - name: Add one more A record, the others are kept
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+        data: 192.0.2.24
+        ttl: 300
+      register: multi_add
+
+    - name: Replace check mode changes nothing
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+        data: [192.0.2.21, 192.0.2.25]
+        ttl: 300
+        solo: true
+      check_mode: true
+      register: multi_replace_check
+
+    - name: List A records before replace
+      serverscom.sc_api.dns_records_info:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+      register: multi_before
+
+    - name: Replace A records, the other values are removed
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+        data: [192.0.2.21, 192.0.2.25]
+        ttl: 300
+        solo: true
+      register: multi_replace
+
+    - name: Replace A records again
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+        data: [192.0.2.21, 192.0.2.25]
+        ttl: 300
+        solo: true
+      register: multi_replace_again
+
+    - name: List A records after replace
+      serverscom.sc_api.dns_records_info:
+        domain_name: '{{ dns_test_domain }}'
+        type: A
+        name: '{{ rec_multi }}'
+      register: multi_after
+
+    - name: Create AAAA records
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: AAAA
+        name: '{{ rec_aaaa }}'
+        data: ['2001:db8::1', '2001:db8::2']
+      register: aaaa_create
+
+    - name: Replace AAAA records with a single one
+      serverscom.sc_api.dns_record:
+        domain_name: '{{ dns_test_domain }}'
+        type: AAAA
+        name: '{{ rec_aaaa }}'
+        data: '2001:db8::3'
+        solo: true
+      register: aaaa_replace
+
+    - name: List AAAA records
+      serverscom.sc_api.dns_records_info:
+        domain_name: '{{ dns_test_domain }}'
+        type: AAAA
+        name: '{{ rec_aaaa }}'
+      register: aaaa_list
+
+    - assert:
+        that:
+          - multi_create is changed
+          - multi_create.dns_records | length == 3
+          - multi_again is not changed
+          - multi_add is changed
+          - multi_add.dns_records | length == 1
+          - multi_before.dns_records | length == 4
+          - multi_replace_check is changed
+          - multi_replace_check.dns_records_removed | length == 3
+          - multi_replace is changed
+          - multi_replace.dns_records_removed | length == 3
+          - multi_replace_again is not changed
+          - multi_after.dns_records | map(attribute='data') | sort | list == ['192.0.2.21', '192.0.2.25']
+          - aaaa_create is changed
+          - aaaa_create.dns_records | length == 2
+          - aaaa_replace is changed
+          - aaaa_replace.dns_records_removed | length == 2
+          - aaaa_list.dns_records | map(attribute='data') | list == ['2001:db8::3']
+
   always:
     - name: Remove test records
       serverscom.sc_api.dns_record:
@@ -281,3 +401,5 @@
         - {type: A, name: '{{ rec_a }}'}
         - {type: MX, name: '{{ rec_mx }}'}
         - {type: CNAME, name: '{{ rec_cname }}'}
+        - {type: A, name: '{{ rec_multi }}'}
+        - {type: AAAA, name: '{{ rec_aaaa }}'}

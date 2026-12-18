@@ -72,11 +72,12 @@ def normalize_record_name(name, domain_name):
 
 def api_record_name(name, domain_name):
     """Name to send to the API. It requires names to be within the domain
-    (FQDN, as it returns them), '@' is kept for the domain itself."""
+    (FQDN, as it returns them)."""
+    domain = domain_name.rstrip(".").lower()
     short = normalize_record_name(name, domain_name)
     if short == "@":
-        return "@"
-    return short + "." + domain_name.rstrip(".").lower()
+        return domain
+    return short + "." + domain
 
 
 def normalize_record_data(record_type, data):
@@ -85,7 +86,7 @@ def normalize_record_data(record_type, data):
     if record_type in HOSTNAME_TYPES:
         return data.rstrip(".").lower()
     if record_type == "SRV":
-        # "priority weight port target": target is a hostname
+        # "weight port target": target is a hostname
         return " ".join(data.split()).rstrip(".").lower()
     return data
 
@@ -253,6 +254,23 @@ class ScDnsRecordsInfo:
         return {"changed": False, "dns_domain_id": domain["id"], "dns_records": records}
 
 
+def as_value_list(data):
+    if data is None:
+        return []
+    if isinstance(data, (list, tuple)):
+        items = list(data)
+    else:
+        items = [data]
+    values = []
+    for item in items:
+        if isinstance(item, (dict, list, tuple)) or item is None:
+            raise ModuleError("Record values must be strings.")
+        item = str(item)
+        if item not in values:
+            values.append(item)
+    return values
+
+
 class ScDnsRecord:
     def __init__(
         self,
@@ -269,6 +287,7 @@ class ScDnsRecord:
         ttl,
         priority,
         checkmode,
+        solo=False,
     ):
         self.api = ScApi(token, endpoint)
         self.state = state
@@ -278,12 +297,14 @@ class ScDnsRecord:
         self.record_id = record_id
         self.record_type = record_type
         self.name = name
-        self.data = data
+        self.values = as_value_list(data)
+        self.data = self.values[0] if len(self.values) == 1 else None
         self.ttl = ttl
         self.priority = priority
+        self.solo = solo
         self.checkmode = checkmode
         if state == "present" and not record_id:
-            if not all([record_type, name, data]):
+            if not all([record_type, name, self.values]):
                 raise ModuleError(
                     "Need type, name and data for state=present "
                     "(or record_id to update an existing record)."
@@ -293,8 +314,16 @@ class ScDnsRecord:
                 raise ModuleError(
                     "Need type and name (or record_id) for state=absent."
                 )
+        if record_id and len(self.values) > 1:
+            raise ModuleError("Only one value is allowed together with record_id.")
+        if record_id and solo:
+            raise ModuleError("solo can't be used together with record_id.")
+        if solo and state != "present":
+            raise ModuleError("solo can be used with state=present only.")
+        if record_type in SINGLE_VALUE_TYPES and len(self.values) > 1:
+            raise ModuleError(f"{record_type} records have a single value per name.")
 
-    def _changes(self, record, domain):
+    def _changes(self, record, domain, data):
         """Return the update body for an existing record, empty if no changes."""
         changes = {}
         rtype = record["type"]
@@ -302,24 +331,49 @@ class ScDnsRecord:
             self.name, domain["name"]
         ) != normalize_record_name(record["name"], domain["name"]):
             changes["name"] = api_record_name(self.name, domain["name"])
-        if self.data is not None and normalize_record_data(
-            rtype, self.data
+        if data is not None and normalize_record_data(
+            rtype, data
         ) != normalize_record_data(rtype, record["data"]):
-            changes["data"] = self.data
+            changes["data"] = data
         if self.ttl is not None and self.ttl != record.get("ttl"):
             changes["ttl"] = self.ttl
         if self.priority is not None and self.priority != record.get("priority"):
             changes["priority"] = self.priority
         return changes
 
-    def _update(self, record, domain):
-        changes = self._changes(record, domain)
+    def _update(self, record, domain, data):
+        """Returns (record, changed)."""
+        changes = self._changes(record, domain, data)
         if not changes:
-            return {"changed": NOT_CHANGED, "dns_record": record}
+            return record, False
         if self.checkmode:
-            return {"changed": CHANGED, "dns_record": dict(record, **changes)}
-        updated = self.api.put_dns_record(domain["id"], record["id"], **changes)
-        return {"changed": CHANGED, "dns_record": updated}
+            return dict(record, **changes), True
+        return self.api.put_dns_record(domain["id"], record["id"], **changes), True
+
+    def _create(self, domain, value):
+        if self.checkmode:
+            return {
+                "id": None,
+                "domain_id": domain["id"],
+                "type": self.record_type,
+                "name": api_record_name(self.name, domain["name"]),
+                "data": value,
+                "ttl": self.ttl,
+                "priority": self.priority,
+            }
+        return self.api.post_dns_record(
+            domain["id"],
+            self.record_type,
+            api_record_name(self.name, domain["name"]),
+            value,
+            ttl=self.ttl,
+            priority=self.priority,
+        )
+
+    def _delete(self, domain, records):
+        if not self.checkmode:
+            for record in records:
+                self.api.delete_dns_record(domain["id"], record["id"])
 
     def _find_by_id(self, domain):
         try:
@@ -327,70 +381,107 @@ class ScDnsRecord:
         except APIError404:
             return None
 
-    def _find_existing(self, domain):
-        # single-valued types are identified by type and name only,
-        # a different value means "update", not "add one more"
-        data = None if self.record_type in SINGLE_VALUE_TYPES else self.data
-        found = [
+    def _find_all(self, domain):
+        """All records with the type and the name."""
+        return [
             record
             for record in self.api.list_dns_records(domain["id"], self.record_type)
-            if record_matches(record, domain["name"], self.record_type, self.name, data)
+            if record_matches(record, domain["name"], self.record_type, self.name)
         ]
-        if len(found) > 1 and self.record_type in SINGLE_VALUE_TYPES:
-            ids = ", ".join(r["id"] for r in found)
-            raise ModuleError(
-                f"Multiple {self.record_type} records found for {self.name} "
-                f"(ids: {ids}). Remove the extra ones first."
+
+    @staticmethod
+    def _result(changed, records, removed=()):
+        return {
+            "changed": changed,
+            "dns_record": records[0] if records else None,
+            "dns_records": records,
+            "dns_records_removed": list(removed),
+        }
+
+    def _present_by_id(self, domain):
+        record = self._find_by_id(domain)
+        if record is None:
+            raise ModuleError(f"DNS record {self.record_id} not found.")
+        if self.record_type and self.record_type != record["type"]:
+            raise ModuleError("Type of an existing DNS record can't be changed.")
+        record, changed = self._update(record, domain, self.data)
+        return self._result(changed, [record])
+
+    def _present_single_valued(self, domain):
+        """CNAME and ALIAS: a different value updates the record, not adds one."""
+        existing = self._find_all(domain)
+        extra = []
+        if len(existing) > 1:
+            if not self.solo:
+                ids = ", ".join(r["id"] for r in existing)
+                raise ModuleError(
+                    f"Multiple {self.record_type} records found for {self.name} "
+                    f"(ids: {ids}). Remove the extra ones or use solo=true."
+                )
+            extra = existing[1:]
+        if existing:
+            record, changed = self._update(existing[0], domain, self.values[0])
+        else:
+            record, changed = self._create(domain, self.values[0]), True
+        self._delete(domain, extra)
+        return self._result(changed or bool(extra), [record], extra)
+
+    def _present_multi_valued(self, domain):
+        """A, AAAA, MX, TXT, ...: every value is a record, the names may repeat."""
+        existing = self._find_all(domain)
+        wanted = set()
+        records = []
+        changed = False
+        for value in self.values:
+            key = normalize_record_data(self.record_type, value)
+            wanted.add(key)
+            match = next(
+                (
+                    r
+                    for r in existing
+                    if normalize_record_data(self.record_type, r["data"]) == key
+                ),
+                None,
             )
-        return found[0] if found else None
+            if match:
+                record, was_changed = self._update(match, domain, value)
+            else:
+                record, was_changed = self._create(domain, value), True
+            records.append(record)
+            changed = changed or was_changed
+        removed = []
+        if self.solo:
+            removed = [
+                r
+                for r in existing
+                if normalize_record_data(self.record_type, r["data"]) not in wanted
+            ]
+            self._delete(domain, removed)
+        return self._result(changed or bool(removed), records, removed)
 
     def state_present(self, domain):
         if self.record_id:
-            record = self._find_by_id(domain)
-            if record is None:
-                raise ModuleError(f"DNS record {self.record_id} not found.")
-            if self.record_type and self.record_type != record["type"]:
-                raise ModuleError("Type of an existing DNS record can't be changed.")
-            return self._update(record, domain)
-        record = self._find_existing(domain)
-        if record:
-            return self._update(record, domain)
-        if self.checkmode:
-            new = {
-                "id": None,
-                "domain_id": domain["id"],
-                "type": self.record_type,
-                "name": api_record_name(self.name, domain["name"]),
-                "data": self.data,
-                "ttl": self.ttl,
-                "priority": self.priority,
-            }
-        else:
-            new = self.api.post_dns_record(
-                domain["id"],
-                self.record_type,
-                api_record_name(self.name, domain["name"]),
-                self.data,
-                ttl=self.ttl,
-                priority=self.priority,
-            )
-        return {"changed": CHANGED, "dns_record": new}
+            return self._present_by_id(domain)
+        if self.record_type in SINGLE_VALUE_TYPES:
+            return self._present_single_valued(domain)
+        return self._present_multi_valued(domain)
 
     def state_absent(self, domain):
         if self.record_id:
             record = self._find_by_id(domain)
             to_delete = [record] if record else []
         else:
-            to_delete = [
-                r
-                for r in self.api.list_dns_records(domain["id"], self.record_type)
-                if record_matches(
-                    r, domain["name"], self.record_type, self.name, self.data
-                )
-            ]
-        if not self.checkmode:
-            for record in to_delete:
-                self.api.delete_dns_record(domain["id"], record["id"])
+            to_delete = self._find_all(domain)
+            if self.values:
+                wanted = {
+                    normalize_record_data(self.record_type, v) for v in self.values
+                }
+                to_delete = [
+                    r
+                    for r in to_delete
+                    if normalize_record_data(self.record_type, r["data"]) in wanted
+                ]
+        self._delete(domain, to_delete)
         return {"changed": bool(to_delete), "dns_records": to_delete}
 
     def run(self):

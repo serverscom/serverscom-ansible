@@ -46,11 +46,21 @@ options:
       choices: ['present', 'absent']
       default: present
       description:
-        - C(present) creates the record, or updates I(ttl) and I(priority) of the matching one.
-        - Records are matched by I(type), I(name) and I(data), so a different value adds one more record (round robin).
-          C(CNAME) and C(ALIAS) have one value per name, they are matched by I(type) and I(name), and the value is updated.
-          The module fails if there are several such records for the name.
-        - C(absent) removes all matching records.
+        - C(present) makes sure that a record exists for every value of I(data), and updates I(ttl) and I(priority) of the existing ones.
+        - Records are matched by I(type), I(name) and value. Values which are not there yet are added.
+          A name may have several C(A), C(AAAA), C(MX) or C(TXT) records (round robin).
+          Other records with the same I(type) and I(name) are kept, unless I(solo=true).
+        - C(CNAME) and C(ALIAS) have one value per name, they are matched by I(type) and I(name), and the value is updated.
+          The module fails if there are several such records for the name, unless I(solo=true).
+        - C(absent) removes the matching records, see I(data).
+    solo:
+      type: bool
+      default: false
+      description:
+        - Only for I(state=present). Whether the values of I(data) should be the only records of this I(type) and I(name).
+        - If C(true), this removes all other records with the same I(type) and I(name). If C(false), the missing values are added
+          and the other records are not touched.
+        - Records of other types or names are never touched.
     record_id:
       type: str
       description:
@@ -65,15 +75,18 @@ options:
       type: str
       description:
         - Record name. Use C(@) for the domain itself.
-        - C(www) and C(www.example.com) are considered equal. The API requires names within the domain, the module sends the full name.
+        - The name of C(SRV) record has the form C(_service._proto.name), for example C(_sip._tcp).
+        - C(www) and C(www.example.com) are considered equal.
         - Required unless I(record_id) is given.
     data:
-      type: str
+      type: raw
       description:
-        - Record value, its format depends on I(type).
-        - For C(SRV) it's C(priority weight port target), for C(CAA) it's C(flag tag value).
+        - Record value, its format depends on I(type). A string is one value (it is not split by commas), a list is several values,
+          each of them is a separate record. C(CNAME) and C(ALIAS) take one value.
+        - For C(SRV) it's C(weight port target), the priority is set by I(priority). For C(CAA) it's C(flag tag value).
         - Required for I(state=present) unless I(record_id) is given.
-        - For I(state=absent) limits removal to records with this value.
+        - For I(state=absent) limits removal to records with these values. Without it all records of the I(type) and I(name) are removed.
+        - Only one value is allowed together with I(record_id).
     ttl:
       type: int
       description: TTL of the record. Not touched if not specified.
@@ -86,7 +99,7 @@ RETURN = """
 dns_record:
   type: dict
   returned: when I(state=present)
-  description: The DNS record.
+  description: The DNS record. If I(data) is a list, it is the first one, see I(dns_records).
   contains:
     id:
       type: str
@@ -118,8 +131,15 @@ dns_record:
 dns_records:
   type: list
   elements: dict
-  returned: when I(state=absent)
-  description: Removed records.
+  returned: always
+  description:
+    - With I(state=present), the records for the values of I(data), in the same order, in the same format as I(dns_record).
+    - With I(state=absent), the removed records.
+dns_records_removed:
+  type: list
+  elements: dict
+  returned: when I(state=present)
+  description: Records removed because of I(solo=true), or because the single value of C(CNAME)/C(ALIAS) was duplicated.
 api_url:
     description: URL for the failed request
     returned: on failure
@@ -131,7 +151,7 @@ status_code:
 """
 
 EXAMPLES = """
-    - name: Add A record
+    - name: Add an A record
       serverscom.sc_api.dns_record:
         token: "{{ api_token }}"
         domain_name: example.com
@@ -139,6 +159,65 @@ EXAMPLES = """
         name: www
         data: 192.0.2.10
         ttl: 300
+
+    - name: Add one more A record for the same name, the existing ones are kept (round robin)
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: A
+        name: www
+        data: 192.0.2.11
+
+    - name: Add several A records at once
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: A
+        name: www
+        data:
+          - 192.0.2.10
+          - 192.0.2.11
+          - 192.0.2.12
+
+    - name: Make these two the only A records of www, the other ones are removed
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: A
+        name: www
+        data:
+          - 192.0.2.20
+          - 192.0.2.21
+        solo: true
+
+    - name: Make this one the only A record of www
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: A
+        name: www
+        data: 192.0.2.30
+        solo: true
+
+    - name: Add AAAA records
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: AAAA
+        name: www
+        data:
+          - 2001:db8::10
+          - 2001:db8::11
+        ttl: 300
+
+    - name: Make this one the only AAAA record of the domain itself
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: AAAA
+        name: "@"
+        data: 2001:db8::1
+        solo: true
 
     - name: Add MX record
       serverscom.sc_api.dns_record:
@@ -148,6 +227,84 @@ EXAMPLES = """
         name: "@"
         data: mail.example.com
         priority: 10
+
+    - name: Add CNAME record, a different target updates the record
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: CNAME
+        name: alias
+        data: target.example.com
+        ttl: 300
+
+    - name: Add ALIAS record for the domain itself
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: ALIAS
+        name: "@"
+        data: target.example.com
+
+    - name: Add TXT record
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: TXT
+        name: "@"
+        data: "v=spf1 include:_spf.example.com ~all"
+
+    - name: Make this one the only TXT record of _verification
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: TXT
+        name: _verification
+        data: "verification-code-12345"
+        solo: true
+
+    - name: Change TTL of the existing A records, the values are not touched
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: A
+        name: www
+        data:
+          - 192.0.2.10
+          - 192.0.2.11
+        ttl: 600
+
+    - name: Change the value of a record by its ID
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        record_id: 0a1b2c3d
+        data: 192.0.2.50
+
+    - name: Add SRV record, the priority is separate from the data (weight port target)
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: SRV
+        name: _sip._tcp
+        data: "5 5060 sip.example.com"
+        priority: 10
+
+    - name: Add CAA record
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: CAA
+        name: "@"
+        data: '0 issue "letsencrypt.org"'
+
+    - name: Remove one A record, the others are kept
+      serverscom.sc_api.dns_record:
+        token: "{{ api_token }}"
+        domain_name: example.com
+        type: A
+        name: www
+        data: 192.0.2.10
+        state: absent
 
     - name: Remove all A records for www
       serverscom.sc_api.dns_record:
@@ -196,9 +353,10 @@ def main():
                 ],
             },
             "name": {"type": "str"},
-            "data": {"type": "str"},
+            "data": {"type": "raw"},
             "ttl": {"type": "int"},
             "priority": {"type": "int"},
+            "solo": {"type": "bool", "default": False},
         },
         required_one_of=[["domain_id", "domain_name", "domain_regex"]],
         mutually_exclusive=[["domain_id", "domain_name", "domain_regex"]],
@@ -218,6 +376,7 @@ def main():
             data=module.params["data"],
             ttl=module.params["ttl"],
             priority=module.params["priority"],
+            solo=module.params["solo"],
             checkmode=module.check_mode,
         )
         module.exit_json(**handler.run())
